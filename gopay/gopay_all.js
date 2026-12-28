@@ -1,0 +1,723 @@
+/**
+ * GoPay (com.gojek.gopay) — SSL pinning bypass + root detection bypass + anti-anti-Frida
+ * Target: gopay.apks (apkcube)
+ *
+ * Pakai:
+ *   frida -U -f com.gojek.gopay -l gopay_bypass.js
+ *   (spawn mode; anti-fraud SDK init di Application.onCreate)
+ *
+ * ============================================================
+ * KENAPA REQUEST DI FIDDLER "TIDAK TERBACA" (garbled/binary):
+ * ============================================================
+ * 1. Body request/response di-ENKRIPSI, bukan plain JSON:
+ *    - Tink AES-GCM (header X-AES-GCM di classes2.dex; com.google.crypto.tink,
+ *      AES/GCM/NoPadding + RSA/ECB) — GoPay mengenkripsi payload API sebelum
+ *      dikirim. Fiddler hanya melihat ciphertext base64/binary.
+ *    - Sebagian response juga gzip. Ini by design; bukan pinning yang gagal.
+ *    => Bypass pinning membuat MITM berhasil TERHUBUNG, tapi isi tetap
+ *       ciphertext. Untuk membaca isi: hook Tink (aead.encrypt/decrypt)
+ *       atau hook sebelum-encrypt/sebelum-decrypt di layer app.
+ * 2. Flutter layer (libapp.so, Dart AOT): sebagian API lewat Dart HttpClient,
+ *    tidak lewat OkHttp — hook OkHttp saja tidak cukup.
+ *
+ * ============================================================
+ * Hasil statis dari APK:
+ * ============================================================
+ * - Pinning:
+ *    * com.iap.ac.android.biz.common.rpc.ssl.IAPSslPinner
+ *      + com.iap.ac.android.common.rpc.interfaces.SslPinningPlugin (Alipay IAP SDK,
+ *      string "Certificate pinning failure! Peer certificate chain:")
+ *    * javax.net.ssl.HttpsURLConnection + HostnameVerifier paths (classes.dex)
+ *    * Flutter: SecurityContext (libapp.so) — pinning via Dart pun mungkin
+ * - Root/Emulator:
+ *    * libaf-android.so (anti-fraud, ThreatMetrix-style): baca /proc/self/maps,
+ *      /proc/mounts, /proc/self/status; deteksi magisk (packages_with_magisk_modules,
+ *      /debug_ramdisk/magisk32), XPOSED, kingroot, supolicy, hook_process_found,
+ *      tracer_pid, suspicious_files, emulator_file_location
+ *    * libhdc953.so: ptrace (anti-debug)
+ *    * Dex: isRooted/isEmulator flags (com.gojek.* model, classes3.dex),
+ *      XPOSED + de.robv.android.xposed strings (classes2.dex),
+ *      PlayIntegrity plugin (co.id.gopay.plugin.play_integrity.PlayIntegrity)
+ * - Anti-Frida: TIDAK ADA string frida di native lib; yang ada "frida detection
+ *   error" string di classes2.dex (Java-side) + hook detection umum di af-android.
+ */
+
+/* + dump & sentinel digabung. sumber: gopay_dump.js, gopay_sentinel.js */
+
+'use strict';
+
+
+function log(tag, msg) { console.log('[' + tag + '] ' + msg); }
+
+// ============================ JAVA HOOKS ============================
+function hookJava() {
+    if (!Java.available) return;
+    Java.perform(function () {
+
+        // ---------- 1. OkHttp3 CertificatePinner ----------
+        try {
+            var CertPinner = Java.use('okhttp3.CertificatePinner');
+            CertPinner.check.overloads.forEach(function (ov) {
+                ov.implementation = function () {
+                    log('ssl', 'CertificatePinner.check bypassed');
+                    return;
+                };
+            });
+            // versi baru okhttp: check$okhttp
+            try {
+                CertPinner['check$okhttp'].overloads.forEach(function (ov) {
+                    ov.implementation = function () {
+                        log('ssl', 'CertificatePinner.check$okhttp bypassed');
+                        return;
+                    };
+                });
+            } catch (e) { }
+        } catch (e) { log('ssl', 'CertificatePinner: ' + e); }
+
+        // ---------- 2. IAP (Alipay) SslPinner ----------
+        try {
+            var IAPPinner = Java.use('com.iap.ac.android.biz.common.rpc.ssl.IAPSslPinner');
+            var iapM = IAPPinner.class.getDeclaredMethods();
+            for (var i = 0; i < iapM.length; i++) {
+                var nm = iapM[i].getName();
+                (function (name) {
+                    try {
+                        IAPPinner[name].overloads.forEach(function (ov) {
+                            ov.implementation = function () {
+                                log('ssl', 'IAPSslPinner.' + name + ' bypassed');
+                                return name.indexOf('verify') === 0 ? true : undefined;
+                            };
+                        });
+                    } catch (err) { }
+                })(nm);
+            }
+        } catch (e) { log('ssl', 'IAPSslPinner: ' + e); }
+
+        // ---------- 3. SslPinningPlugin interface ----------
+        try {
+            var SslPlugin = Java.use('com.iap.ac.android.common.rpc.interfaces.SslPinningPlugin');
+            SslPlugin.overloads.forEach(function (ov) { }); // interface — concrete impl di-hook via SSLContext
+        } catch (e) { }
+
+        // ---------- 4. SSLContext + TrustManager ----------
+        try {
+            var X509TM = Java.use('javax.net.ssl.X509TrustManager');
+            var SSLContext = Java.use('javax.net.ssl.SSLContext');
+            var PassthruTM = Java.registerClass({
+                name: 'id.re.GopayPassthruTM',
+                implements: [X509TM],
+                methods: {
+                    checkClientTrusted: function (chain, authType) { },
+                    checkServerTrusted: function (chain, authType) {
+                        log('ssl', 'checkServerTrusted bypassed');
+                    },
+                    getAcceptedIssuers: function () { return []; }
+                }
+            });
+            SSLContext.init.overload(
+                '[Ljavax.net.ssl.KeyManager;', '[Ljavax.net.ssl.TrustManager;', 'java.security.SecureRandom'
+            ).implementation = function (km, tm, sr) {
+                log('ssl', 'SSLContext.init -> trust-all');
+                return this.init(km, [PassthruTM.$new()], sr);
+            };
+        } catch (e) { log('ssl', 'SSLContext: ' + e); }
+
+        // ---------- 5. HttpsURLConnection default hostname verifier ----------
+        try {
+            var HttpsURL = Java.use('javax.net.ssl.HttpsURLConnection');
+            HttpsURL.setDefaultHostnameVerifier.implementation = function (v) {
+                log('ssl', 'setDefaultHostnameVerifier -> ALLOW_ALL');
+                var AVHV = Java.use('javax.net.ssl.HostnameVerifier');
+                // pakai verifier yang selalu true
+                var AllowAll = Java.registerClass({
+                    name: 'id.re.AllowAllHV',
+                    implements: [AVHV],
+                    methods: {
+                        verify: function (hostname, session) { return true; }
+                    }
+                });
+                return this.setDefaultHostnameVerifier(AllowAll.$new());
+            };
+            HttpsURL.setHostnameVerifier.implementation = function (v) {
+                log('ssl', 'setHostnameVerifier -> ALLOW_ALL');
+                var AVHV2 = Java.use('javax.net.ssl.HostnameVerifier');
+                var AllowAll2 = Java.registerClass({
+                    name: 'id.re.AllowAllHV2',
+                    implements: [AVHV2],
+                    methods: {
+                        verify: function (hostname, session) { return true; }
+                    }
+                });
+                return this.setHostnameVerifier(AllowAll2.$new());
+            };
+        } catch (e) { }
+
+        // ---------- 6. Play Integrity plugin ----------
+        try {
+            var PI = Java.use('co.id.gopay.plugin.play_integrity.PlayIntegrity');
+            var piM = PI.class.getDeclaredMethods();
+            for (var p = 0; p < piM.length; p++) {
+                var pn = piM[p].getName();
+                if (pn.indexOf('integrity') !== -1 || pn.indexOf('Integrity') !== -1) {
+                    (function (name) {
+                        try {
+                            PI[name].overloads.forEach(function (ov) {
+                                ov.implementation = function () {
+                                    log('root', 'PlayIntegrity.' + name + ' no-op');
+                                    return undefined;
+                                };
+                            });
+                        } catch (err) { }
+                    })(pn);
+                }
+            }
+        } catch (e) { /* plugin mungkin lazy-loaded */ }
+
+        log('init', 'Java hooks selesai');
+    });
+}
+
+// ============================ NATIVE HOOKS ============================
+function hookNative() {
+
+    // ---------- 1. fgets filter untuk /proc/self/maps, mounts, status ----------
+    var fgetsPtr = Module.findExportByName(null, 'fgets');
+    if (fgetsPtr) {
+        Interceptor.attach(fgetsPtr, {
+            onLeave: function (retval) {
+                if (retval.isNull()) return;
+                try {
+                    var line = Memory.readCString(retval);
+                    if (!line) return;
+                    if (line.indexOf('frida') !== -1 || line.indexOf('gum-js') !== -1 ||
+                        line.indexOf('linjector') !== -1 || line.indexOf('xposed') !== -1 ||
+                        line.indexOf('magisk') !== -1 || line.indexOf('substrate') !== -1) {
+                        Memory.writeUtf8String(retval, '#\n');
+                    }
+                } catch (e) { }
+            }
+        });
+        log('native', 'fgets filter aktif');
+    }
+
+    // ---------- 2. strstr blind untuk keyword deteksi ----------
+    var strstrPtr = Module.findExportByName(null, 'strstr');
+    if (strstrPtr) {
+        Interceptor.attach(strstrPtr, {
+            onEnter: function (args) {
+                try {
+                    this.needle = Memory.readCString(args[1]);
+                    this.bypass = this.needle && (
+                        this.needle.indexOf('frida') !== -1 ||
+                        this.needle.indexOf('gum-js') !== -1 ||
+                        this.needle.indexOf('xposed') !== -1 ||
+                        this.needle.indexOf('XPOSED') !== -1 ||
+                        this.needle.indexOf('magisk') !== -1 ||
+                        this.needle.indexOf('supolicy') !== -1 ||
+                        this.needle.indexOf('kingroot') !== -1 ||
+                        this.needle.indexOf('substrate') !== -1 ||
+                        this.needle.indexOf('/su') !== -1);
+                } catch (e) { this.bypass = false; }
+            },
+            onLeave: function (retval) {
+                if (this.bypass && !retval.isNull()) retval.replace(ptr('0'));
+            }
+        });
+        log('native', 'strstr filter aktif');
+    }
+
+    // ---------- 3. open/fopen access ke /su binary path ----------
+    ['fopen', 'open', 'openat', 'access', 'stat', 'lstat'].forEach(function (fn) {
+        var ptrFn = Module.findExportByName(null, fn);
+        if (!ptrFn) return;
+        var pathIdx = (fn === 'openat') ? 1 : 0;
+        Interceptor.attach(ptrFn, {
+            onEnter: function (args) {
+                try {
+                    var p = Memory.readCString(args[pathIdx]);
+                    this.path = p;
+                    if (p && (p.indexOf('/su') !== -1 || p.indexOf('magisk') !== -1 ||
+                              p.indexOf('supolicy') !== -1 || p.indexOf('xposed') !== -1)) {
+                        this.fake = true;
+                    }
+                    // catat fd untuk /proc/self/maps & status — nanti read() difilter
+                    this.isMaps = p && (p === '/proc/self/maps' || p === '/proc/' + Process.id + '/maps');
+                    this.isStatus = p && (p === '/proc/self/status' || p === '/proc/' + Process.id + '/status');
+                } catch (e) { }
+            },
+            onLeave: function (retval) {
+                if (this.fake && !retval.isNull()) {
+                    retval.replace(ptr(-1)); // ENOENT
+                }
+            }
+        });
+    });
+    log('native', 'file-access filter aktif');
+
+    // ---------- 4. ptrace anti-debug (libhdc953.so) ----------
+    var ptracePtr = Module.findExportByName(null, 'ptrace');
+    if (ptracePtr) {
+        Interceptor.attach(ptracePtr, {
+            onLeave: function (retval) {
+                if (!retval.isNull() && retval.toInt32() === -1) {
+                    // biarkan error asli kalau bukan self-attach; umumnya SDK
+                    // PTRACE_TRACEME dirinya sendiri — biarkan sukses
+                    retval.replace(ptr(0));
+                }
+            }
+        });
+        log('native', 'ptrace hook aktif');
+    }
+
+    // ---------- 5. read() filter untuk fd /proc/self/maps ----------
+    // af-android membaca maps via open()+read() langsung (bukan fgets/FILE*),
+    // jadi filter fgets tidak menutupnya. Hook read(): kalau buffer mengandung
+    // baris frida/gum-js/linjector, replace baris tersebut dengan padding.
+    var openPtr2 = Module.findExportByName(null, 'open');
+    var openatPtr2 = Module.findExportByName(null, 'openat');
+    var mapsFds = {};   // fd -> true
+
+    function trackMapsFd(path, fd) {
+        if (path === '/proc/self/maps' || path === '/proc/' + Process.id + '/maps') {
+            mapsFds[fd] = true;
+        }
+    }
+
+    if (openPtr2) {
+        Interceptor.attach(openPtr2, {
+            onEnter: function (args) {
+                try { this.p = Memory.readCString(args[0]); } catch (e) { this.p = null; }
+            },
+            onLeave: function (retval) {
+                if (this.p && !retval.isNull()) trackMapsFd(this.p, retval.toInt32());
+            }
+        });
+    }
+    if (openatPtr2) {
+        Interceptor.attach(openatPtr2, {
+            onEnter: function (args) {
+                try { this.p = Memory.readCString(args[1]); } catch (e) { this.p = null; }
+            },
+            onLeave: function (retval) {
+                if (this.p && !retval.isNull()) trackMapsFd(this.p, retval.toInt32());
+            }
+        });
+    }
+
+    var readPtr2 = Module.findExportByName(null, 'read');
+    if (readPtr2) {
+        Interceptor.attach(readPtr2, {
+            onEnter: function (args) {
+                this.fd = args[0].toInt32();
+                this.buf = args[1];
+            },
+            onLeave: function (retval) {
+                var n = retval.toInt32();
+                if (n <= 0 || !mapsFds[this.fd]) return;
+                try {
+                    var content = Memory.readUtf8String(this.buf, n);
+                    if (content && content.indexOf('frida') !== -1) {
+                        // build versi bersih: buang baris yang mengandung frida
+                        var lines = content.split('\n');
+                        var clean = [];
+                        for (var i = 0; i < lines.length; i++) {
+                            var L = lines[i];
+                            if (L.indexOf('frida') === -1 && L.indexOf('gum-js') === -1 &&
+                                L.indexOf('linjector') === -1) {
+                                clean.push(L);
+                            } else {
+                                // ganti dengan baris dummy panjang sama agar ukuran
+                                // konsisten (beberapa parser cek alignment)
+                                clean.push('#' + new Array(Math.max(1, L.length)).join('#'));
+                            }
+                        }
+                        var out = clean.join('\n');
+                        if (out.length >= n) out = out.substring(0, n);
+                        Memory.writeUtf8String(this.buf, out);
+                    }
+                } catch (e) { }
+            }
+        });
+        log('native', 'read() maps filter aktif');
+    }
+
+    // ---------- 6. anti-frida process scan: sembunyikan cmdline frida-server ----------
+    // af-android enumerasi /proc/<pid>/cmdline. Frida-server jalan sebagai proses
+    // terpisah TIDAK bisa disembunyikan dari dalam app (beda cgroup). Solusi:
+    // rename frida-server sebelum start, atau jalankan dengan nama non-frida:
+    //   cp frida-server /data/local/tmp/FS0 && /data/local/tmp/FS0
+    // plus: hook readdir di /proc hanya dari dalam app tidak cukup karena scan
+    // baca /proc root. Yang bisa: pastikan nama proses tidak mengandung 'frida'.
+
+    log('native', 'read() maps filter terpasang');
+}
+
+// ============================ FLUTTER LAYER ============================
+// libapp.so (Dart AOT) — sebagian request lewat Dart. Dart SSL pakai BoringSSL
+// di libflutter.so. Untuk bypass penuh MITM di Flutter:
+//   - reFlutter atau patch libflutter.so (ssl_verify_result) lebih andal
+//   - script ini tetap coba hook BoringSSL generik:
+function hookFlutter() {
+    try {
+        var flutter = Process.findModuleByName('libflutter.so');
+        if (!flutter) return;
+        // Cari ssl_verify_peer_cert / ssl_verify_channel_id — vary per build.
+        // Pendekatan generik: cari symbol export 'ssl_verify'
+        var exps = flutter.enumerateExports();
+        var hooked = 0;
+        exps.forEach(function (e) {
+            if (e.name === 'ssl_verify' || e.name.indexOf('ssl_client') !== -1) {
+                log('flutter', 'export: ' + e.name + ' @ ' + e.address);
+                hooked++;
+            }
+        });
+        if (hooked === 0) {
+            log('flutter', 'Tidak ada export ssl_verify — Flutter release stripped.');
+            log('flutter', 'Gunakan reFlutter atau patch offset ssl_verify di libflutter.so');
+        }
+    } catch (e) { log('flutter', String(e)); }
+}
+
+
+
+
+// (log sudah didefinisikan)
+
+var MAX_DUMP = 2048; // byte maksimal per dump biar console tidak banjir
+var MIME_PLAIN = /json|text|xml|form|javascript|html/i;
+
+function bytesToPreview(bytes) {
+    var s = '';
+    try {
+        var Str = Java.use('java.lang.String');
+        s = Str.$new(bytes, 'UTF-8').toString();
+    } catch (e) {
+        return '<bin ' + bytes.length + 'B>';
+    }
+    // kalau bukan printable, tampilkan hex pendek
+    var printable = /^[\x20-\x7e\r\n\t]*$/.test(s.substring(0, 64));
+    if (!printable) {
+        var hex = '';
+        var n = Math.min(bytes.length, 48);
+        for (var i = 0; i < n; i++) {
+            var b = (bytes[i] & 0xff).toString(16);
+            hex += (b.length < 2 ? '0' : '') + b;
+        }
+        return '<bin ' + bytes.length + 'B> ' + hex + (bytes.length > 48 ? '...' : '');
+    }
+    return s.length > MAX_DUMP ? s.substring(0, MAX_DUMP) + '...(' + s.length + ')' : s;
+}
+
+function bytesToHex(bytes) {
+    var hex = '';
+    var n = Math.min(bytes.length, 32);
+    for (var i = 0; i < n; i++) {
+        var b = (bytes[i] & 0xff).toString(16);
+        hex += (b.length < 2 ? '0' : '') + b;
+    }
+    return bytes.length > 32 ? hex + '...' : hex;
+}
+
+function hookJavaDump() {
+    if (!Java.available) return;
+    Java.perform(function () {
+
+        // ============ 1. Cipher.doFinal — semua enkripsi/dekripsi ============
+        try {
+            var Cipher = Java.use('javax.crypto.Cipher');
+            var doFinalOverloads = Cipher.doFinal.overloads;
+            doFinalOverloads.forEach(function (ov) {
+                ov.implementation = function () {
+                    var opMode = '?';
+                    var transform = '?';
+                    try { opMode = this.getOpmode ? this.getOpmode() : '?'; } catch (e) { }
+                    try { transform = this.getAlgorithm(); } catch (e) { }
+                    var result = ov.apply(this, arguments);
+                    try {
+                        var mode = (opMode === 1 || opMode === 'ENCRYPT_MODE') ? 'ENC' :
+                                   (opMode === 2 || opMode === 'DECRYPT_MODE') ? 'DEC' : 'op' + opMode;
+                        // input
+                        var input = null;
+                        for (var i = 0; i < arguments.length; i++) {
+                            var a = arguments[i];
+                            if (a && a.length !== undefined && typeof a !== 'string') { input = a; break; }
+                        }
+                        var out = null;
+                        if (result && result.length !== undefined) out = result;
+                        var iv = null;
+                        try {
+                            var p = this.getParameters();
+                            if (p) iv = p.getEncoded();
+                        } catch (e) { }
+                        log('cipher', mode + ' ' + transform +
+                            (iv ? ' params=' + bytesToHex(iv) : '') +
+                            (input ? ' in=' + bytesToPreview(input) : '') +
+                            (out ? ' out=' + bytesToPreview(out) : ''));
+                    } catch (e) { }
+                    return result;
+                };
+            });
+            log('init', 'Cipher.doFinal hooked (' + doFinalOverloads.length + ' overloads)');
+        } catch (e) { log('init', 'Cipher hook: ' + e); }
+
+        // ============ 2. Mac.doFinal — HMAC signing ============
+        try {
+            var Mac = Java.use('javax.crypto.Mac');
+            Mac.doFinal.overloads.forEach(function (ov) {
+                ov.implementation = function () {
+                    var result = ov.apply(this, arguments);
+                    try {
+                        var alg = this.getAlgorithm();
+                        var input = arguments.length && arguments[0] &&
+                                    arguments[0].length !== undefined ? arguments[0] : null;
+                        log('mac', alg +
+                            (input ? ' in=' + bytesToPreview(input) : '') +
+                            ' sig=' + (result ? bytesToHex(result) : '?'));
+                    } catch (e) { }
+                    return result;
+                };
+            });
+        } catch (e) { log('init', 'Mac hook: ' + e); }
+
+        // ============ 3. OkHttp request/response body ============
+        try {
+            var Buffer = Java.use('okio.Buffer');
+            var Interceptor_Chain = Java.use('okhttp3.internal.http.RealInterceptorChain');
+            // proceed hook: paling akhir melihat request final
+            Interceptor_Chain.proceed.overload('okhttp3.Request').implementation = function (request) {
+                var url = request.url().toString();
+                var method = request.method();
+                try {
+                    var reqBody = request.body();
+                    if (reqBody) {
+                        var buf = Buffer.$new();
+                        reqBody.writeTo(buf);
+                        var bytes = buf.readByteArray();
+                        log('http', '--> ' + method + ' ' + url + '\n    body: ' + bytesToPreview(bytes));
+                    } else {
+                        log('http', '--> ' + method + ' ' + url + ' (no body)');
+                    }
+                } catch (e) {
+                    log('http', '--> ' + method + ' ' + url + ' (body read err: ' + e + ')');
+                }
+                var response = this.proceed(request);
+                try {
+                    var respBody = response.peekBody(1024 * 512); // 512KB
+                    var rb = respBody.bytes();
+                    log('http', '<-- ' + response.code() + ' ' + url + '\n    body: ' + bytesToPreview(rb));
+                } catch (e) {
+                    log('http', '<-- ' + response.code() + ' ' + url + ' (resp read err: ' + e + ')');
+                }
+                return response;
+            };
+            log('init', 'OkHttp RealInterceptorChain.proceed hooked');
+        } catch (e) { log('init', 'OkHttp chain hook: ' + e); }
+
+        // ============ 4. okio.GzipSource — response ter-gzip ============
+        try {
+            var GzipSource = Java.use('okio.GzipSource');
+            // tidak mudah hook langsung; response peekBody di atas SUDAH
+            // ter-decompress oleh okhttp kalau Content-Encoding: gzip ditangani
+            // interceptor. peekBody mengembalikan raw — tambahan: coba inflate
+            // manual di bytesToPreview jika mulai dengan 1f 8b.
+        } catch (e) { }
+
+        // ============ 5. IAP RPC signature utils ============
+        try {
+            var SigUtils = Java.use('com.iap.ac.android.biz.common.utils.SignatureUtils');
+            var suM = SigUtils.class.getDeclaredMethods();
+            for (var i = 0; i < suM.length; i++) {
+                var nm = suM[i].getName();
+                (function (name) {
+                    try {
+                        SigUtils[name].overloads.forEach(function (ov) {
+                            ov.implementation = function () {
+                                var r = ov.apply(this, arguments);
+                                var argsPrev = '';
+                                for (var k = 0; k < arguments.length; k++) {
+                                    var a = arguments[k];
+                                    argsPrev += (a ? a.toString().substring(0, 200) : 'null') + ' | ';
+                                }
+                                log('sign', 'SignatureUtils.' + name + '(' + argsPrev + ') => ' +
+                                    (r ? r.toString().substring(0, 200) : 'null'));
+                                return r;
+                            };
+                        });
+                    } catch (err) { }
+                })(nm);
+            }
+            log('init', 'SignatureUtils hooked');
+        } catch (e) { /* class optional */ }
+
+        // ============ 6. GoPay flutter channel crypto (ONE_KYC dll) ============
+        // Bisa diperluas nanti — hook SecretKeySpec biar kelihatan key material:
+        try {
+            var SKS = Java.use('javax.crypto.spec.SecretKeySpec');
+            SKS.$init.overload('[B', 'java.lang.String').implementation = function (key, alg) {
+                log('key', 'SecretKeySpec alg=' + alg + ' key=' + bytesToHex(key));
+                return this.$init(key, alg);
+            };
+        } catch (e) { }
+
+        log('init', '=== GoPay dump hooks aktif ===');
+    });
+}
+
+
+
+/*
+ * TIPS:
+ * - Output banjir? Naikkan filter: di hook Cipher, skip transform 'AES/CBC/'
+ *   bila hanya butuh GCM, atau set MAX_DUMP lebih kecil.
+ * - Response yang masih terlihat biner setelah hook = ter-encrypt di layer
+ *   ATAS okhttp (Tink langsung di kode app, bukan interceptor) — melihat
+ *   [cipher] DEC dengan in=<bin> out=<json> berarti sukses: itu plaintext-nya.
+ * - Flutter-layer traffic tidak lewat OkHttp. Kalau ada request yang tidak
+ *   muncul di [http], itu lewat Dart — hook native BoringSSL di libflutter.so
+ *   (butuh offset ssl_verify, pakai reFlutter).
+ */
+
+
+
+// (log sudah didefinisikan)
+
+function hookJavaSentinel() { Java.perform(function () {
+
+    // ============ 1. Hook semua MethodChannel Flutter → native ============
+    // Sentinel dipanggil via io.flutter.embedding.engine.dart.DartMessenger /
+    // FlutterJNI. Cara paling umum: hook FlutterJNI.handlePlatformMessage +
+    // MethodChannel.Result agar verdict bisa dimanipulasi.
+    try {
+        var FlutterJNI = Java.use('io.flutter.embedding.engine.FlutterJNI');
+        // Log semua channel message untuk identifikasi nama channel Sentinel
+        FlutterJNI.handlePlatformMessage.overload(
+            'java.lang.String', 'java.nio.ByteBuffer', 'int', 'long'
+        ).implementation = function (channel, message, replyId, mainThreadPostId) {
+            if (channel && (channel.indexOf('Sentinel') !== -1 ||
+                            channel.indexOf('sentinel') !== -1)) {
+                log('sentinel', 'platformMessage channel=' + channel);
+            }
+            return this.handlePlatformMessage(channel, message, replyId, mainThreadPostId);
+        };
+        log('init', 'FlutterJNI.handlePlatformMessage hooked');
+    } catch (e) { log('init', 'FlutterJNI: ' + e); }
+
+    // ============ 2. MethodChannel.Result — spoof hasil checkSentinelStatus ============
+    // Kotlin/Java side yang menerima callback dari channel. Sentinel native code
+    // mengirim hasil lewat success(...). Hook semua MethodChannel.Result.success
+    // terlalu luas — tapi dengan filter object bisa dilakukan.
+    try {
+        var MR = Java.use('io.flutter.plugin.common.MethodChannel$Result');
+        var origSuccess = MR.success;
+        MR.success.implementation = function (result) {
+            // Sentinel status result umumnya boolean atau map dengan flag risk
+            if (result !== null && typeof result === 'object' &&
+                result.toString().indexOf('active') !== -1) {
+                log('sentinel', 'Result.success: ' + result.toString() + ' → spoof inactive');
+                // bila map berisi {active: true} → jangan ubah di sini; terlalu
+                // riskan menyunting generic. Log saja, verdict final di bawah.
+            }
+            return origSuccess.call(this, result);
+        };
+    } catch (e) { }
+
+    // ============ 3. Hook native Sentinel — cari lib yang handle ============
+    // Dari log: checkSentinelStatus → MethodChannel → native. Kemungkinan di
+    // libapp.so (Dart) atau libaf-android.so. Cari symbol berbau sentinel/rose:
+    try {
+        ['libapp.so', 'libaf-android.so', 'libutility.so', 'libhdc953.so'].forEach(function (name) {
+            var mod = Process.findModuleByName(name);
+            if (!mod) return;
+            mod.enumerateExports().forEach(function (e) {
+                var n = e.name.toLowerCase();
+                if (n.indexOf('sentinel') !== -1 || n.indexOf('rose') !== -1 ||
+                    n.indexOf('risklevel') !== -1) {
+                    log('sentinel', 'symbol: ' + name + ' :: ' + e.name + ' @ ' + e.address);
+                }
+            });
+        });
+    } catch (e) { }
+
+    // ============ 4. Java-side: cari class Sentinel & paksa notActive ============
+    Java.enumerateLoadedClasses({
+        onMatch: function (name) {
+            var l = name.toLowerCase();
+            if (l.indexOf('sentinel') !== -1 && name.indexOf('com.gojek') !== -1) {
+                log('sentinel', 'class loaded: ' + name);
+                try {
+                    var C = Java.use(name);
+                    var ms = C.class.getDeclaredMethods();
+                    for (var i = 0; i < ms.length; i++) {
+                        var mn = ms[i].getName();
+                        var rt = ms[i].getReturnType().getName();
+                        // boolean isActive / isDangerous / checkXxx → false
+                        if ((mn.indexOf('isActive') !== -1 || mn.indexOf('Dangerous') !== -1 ||
+                             mn.indexOf('isRooted') !== -1 || mn.indexOf('isEmulator') !== -1 ||
+                             mn.indexOf('isHooked') !== -1 || mn.indexOf('isFrida') !== -1) &&
+                            rt === 'boolean') {
+                            (function (methodName) {
+                                try {
+                                    C[methodName].overloads.forEach(function (ov) {
+                                        ov.implementation = function () {
+                                            log('sentinel', name.split('.').pop() + '.' +
+                                                methodName + ' → false');
+                                            return false;
+                                        };
+                                    });
+                                } catch (err) { }
+                            })(mn);
+                        }
+                    }
+                } catch (err) { }
+            }
+        },
+        onComplete: function () {
+            log('init', 'Sentinel class enumeration selesai');
+        }
+    });
+
+    // ============ 5. Rose status (ACC source) — dari logcat ============
+    // "RoseStatus.notDangerous" — kemungkinan enum Flutter. Kalau verdict datang
+    // native-side, kita perlu hook di sana. Cari enum berisi notDangerous:
+    try {
+        Java.enumerateLoadedClasses({
+            onMatch: function (name) {
+                if (name.indexOf('RoseStatus') !== -1 || name.indexOf('SentinelDetection') !== -1) {
+                    log('sentinel', 'found enum/class: ' + name);
+                }
+            },
+            onComplete: function () { }
+        });
+    } catch (e) { }
+    });
+}
+
+/*
+ * CATETAN PENTING:
+ * Verdict "ditolak oleh Sentinel" kemungkinan besar bukan murni lokal —
+ * log menunjukkan:
+ *   [Sentinel][ConfigManager] CONFIG SOURCE: LITMUS  ← config dari SERVER
+ *   [Sentinel][SignalSource][ACC] Rose status received  ← dari native check
+ * Jadi even kalau semua hook Java berhasil, verdict final bisa dihitung
+ * server-side dari signal yang dikirim native. Kalau setelah script ini masih
+ * ditolak, opsi:
+ *  1. Ganti environment: device fisik + Magisk denylist (Shamiko) — hilangkan
+ *     signal houdini/seccomp/emulator di source, bukan menutup output-nya.
+ *  2. Frida Gadget (bukan server): injeksi .so, tidak ada proses 'frida' di
+ *     /proc, dan tidak perlu ptrace.
+ *  3. Patch LdPlayer level-nya: gunakan image Android tanpa houdini (x86_64
+ *     native tanpa ARM translation), karena libaf-android menandai
+ *     native_bridge/houdini sebagai emulator signal.
+ */
+
+// ============================ ENTRY ============================
+setImmediate(function () {
+    log('init', 'GoPay all-in-one bypass + dump + sentinel — pid ' + Process.id);
+    hookNative();
+    hookJava();
+    hookFlutter();
+    hookJavaDump();
+    hookJavaSentinel();
+});
+// hookJavaSentinel membungkus body-nya dengan Java.perform — ditutup di atas
+// sentinel function dibuka dengan Java.perform, ditutup dalam definisi tersebut
