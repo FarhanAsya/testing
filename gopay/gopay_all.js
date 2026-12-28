@@ -583,23 +583,43 @@ function hookJavaDump() {
 
 function hookJavaSentinel() { Java.perform(function () {
 
-    // ============ 1. Hook semua MethodChannel Flutter → native ============
-    // Sentinel dipanggil via io.flutter.embedding.engine.dart.DartMessenger /
-    // FlutterJNI. Cara paling umum: hook FlutterJNI.handlePlatformMessage +
-    // MethodChannel.Result agar verdict bisa dimanipulasi.
+    // ============ 1. Hook Flutter platform messages (dua arah) ============
+    // Sentinel pakai channel:
+    //   com.gopay.sentinel/method   (Dart -> native, method call)
+    //   com.gopay.sentinel/events   (Dart -> native, event listen; native -> Dart push)
+    // handlePlatformMessage = Dart -> native, dispatchPlatformMessage = native -> Dart.
+    function _bufStr(bb) {
+        try {
+            if (!bb) return '';
+            var dup = bb.duplicate();
+            var n = dup.remaining();
+            var len = Math.min(n, 256);
+            var arr = Java.array('byte', new Array(len).fill(0));
+            dup.get(arr, 0, len);
+            var Str = Java.use('java.lang.String');
+            return Str.$new(arr, 'UTF-8').toString().replace(/[^\x20-\x7e]/g, '.');
+        } catch (e) { return 'ERR:' + e; }
+    }
     try {
         var FlutterJNI = Java.use('io.flutter.embedding.engine.FlutterJNI');
-        // Log semua channel message untuk identifikasi nama channel Sentinel
-        FlutterJNI.handlePlatformMessage.overload(
-            'java.lang.String', 'java.nio.ByteBuffer', 'int', 'long'
-        ).implementation = function (channel, message, replyId, mainThreadPostId) {
-            if (channel && (channel.indexOf('Sentinel') !== -1 ||
-                            channel.indexOf('sentinel') !== -1)) {
-                log('sentinel', 'platformMessage channel=' + channel);
-            }
-            return this.handlePlatformMessage(channel, message, replyId, mainThreadPostId);
-        };
-        log('init', 'FlutterJNI.handlePlatformMessage hooked');
+        ['handlePlatformMessage', 'dispatchPlatformMessage'].forEach(function (mn) {
+            try {
+                FlutterJNI[mn].overloads.forEach(function (ov) {
+                    ov.implementation = function () {
+                        try {
+                            var ch = (arguments.length > 0 && arguments[0] !== null)
+                                ? arguments[0].toString() : '';
+                            if (ch && ch.indexOf('sentinel') !== -1) {
+                                log('sentinel', mn + ' ch=' + ch +
+                                    ' data=' + _bufStr(arguments[1]));
+                            }
+                        } catch (e) { }
+                        return ov.apply(this, arguments);
+                    };
+                });
+                log('init', 'FlutterJNI.' + mn + ' hooked');
+            } catch (e2) { log('init', 'FlutterJNI.' + mn + ': ' + e2); }
+        });
     } catch (e) { log('init', 'FlutterJNI: ' + e); }
 
     // ============ 2. MethodChannel.Result — spoof hasil checkSentinelStatus ============
@@ -760,17 +780,21 @@ function hookJavaSentinel() { Java.perform(function () {
     // Build fields ke device fisik umum.
     try {
         var Build = Java.use('android.os.Build');
-        Build.DEVICE.value = 'star2qltechn';
-        Build.PRODUCT.value = 'star2qltechn';
-        Build.BRAND.value = 'samsung';
-        Build.MANUFACTURER.value = 'samsung';
-        Build.MODEL.value = 'SM-G975F';
-        Build.FINGERPRINT.value = 'samsung/star2qltechnxx/star2qltechn:10/QP1A.190711.020/G975FXXU8DTJ1:user/release-keys';
-        Build.HARDWARE.value = 'exynos9820';
-        Build.FLATTENED_HARDWARE.value = 'exynos9820';
-        var BuildVer = Java.use('android.os.Build$VERSION');
-        BuildVer.RELEASE.value = '10';
-        BuildVer.SDK_INT.value = 29;
+        var BF = {
+            DEVICE: 'star2qltechn',
+            PRODUCT: 'star2qltechn',
+            BRAND: 'samsung',
+            MANUFACTURER: 'samsung',
+            MODEL: 'SM-G975F',
+            FINGERPRINT: 'samsung/star2qltechnxx/star2qltechn:10/QP1A.190711.020/G975FXXU8DTJ1:user/release-keys',
+            HARDWARE: 'exynos9820',
+            FLATTENED_HARDWARE: 'exynos9820'
+        };
+        Object.keys(BF).forEach(function (k) {
+            try { Build[k].value = BF[k]; } catch (e1) { log('spoof', 'Build.' + k + ': ' + e1); }
+        });
+        try { Java.use('android.os.Build$VERSION').RELEASE.value = '10'; } catch (e2) { }
+        try { Java.use('android.os.Build$VERSION').SDK_INT.value = 29; } catch (e3) { }
         log('spoof', 'Build fields → Samsung S10+');
     } catch (e) { log('spoof', 'Build: ' + e); }
     // SystemProperties — cpu_abi, houdini
@@ -797,6 +821,7 @@ function hookJavaSentinel() { Java.perform(function () {
 // (SIGKILL dari system_server / LDPlayer APP_KILL / LMK). SIGKILL tidak bisa
 // ditangkap di dalam proses — yang tertangkap hanya heartbeat yang mendadak
 // berhenti dan logcat ActivityManager.
+var _replacedExitAddrs = {};
 function hookKillDiag() {
     log('init', 'hookKillDiag start');
     try {
@@ -903,10 +928,35 @@ function hookKillDiag() {
                         while (true) { if (usleepFn) usleepFn(1000000); }
                     }, 'void', ['int']));
                 }
+                _replacedExitAddrs[p.toString()] = true;
                 log('init', 'libc ' + fn + ' REPLACED');
             } catch (e2) { log('kill', fn + ' replace: ' + e2); }
         });
     } catch (e) { log('kill', 'exit hooks: ' + e); }
+
+    // 1b. Scan semua module untuk export exit/_exit/abort lain (mis. libc arm64
+    //     hasil terjemahan houdini — beda dari libc x86_64 yang sudah di-replace)
+    try {
+        var seenExit = {};
+        Process.enumerateModules().forEach(function (m) {
+            try {
+                m.enumerateExports().forEach(function (e) {
+                    if (e.name !== 'exit' && e.name !== '_exit' && e.name !== 'abort') return;
+                    var key = e.address.toString();
+                    if (seenExit[key] || _replacedExitAddrs[key]) return;
+                    seenExit[key] = true;
+                    try {
+                        Interceptor.replace(e.address, new NativeCallback(function (c) {
+                            log('block', 'mod ' + m.name + ' ' + e.name + '(' + c + ') DIBLOKIR');
+                            var up = Module.findGlobalExportByName('usleep');
+                            if (up) { var f = new NativeFunction(up, 'int', ['uint']); while (true) f(1000000); }
+                        }, 'void', ['int']));
+                        log('init', 'mod ' + m.name + ' :: ' + e.name + ' REPLACED @ ' + e.address);
+                    } catch (e3) { }
+                });
+            } catch (e2) { }
+        });
+    } catch (e) { log('kill', 'module exit scan: ' + e); }
 
     // 2. syscall(2) langsung untuk exit_group/exit
     try {
