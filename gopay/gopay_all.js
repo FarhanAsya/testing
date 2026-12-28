@@ -862,6 +862,58 @@ function hookJavaSentinel() { Java.perform(function () {
 // (SIGKILL dari system_server / LDPlayer APP_KILL / LMK). SIGKILL tidak bisa
 // ditangkap di dalam proses — yang tertangkap hanya heartbeat yang mendadak
 // berhenti dan logcat ActivityManager.
+// ============================ CRASH EXCEPTION HOOKS ============================
+// Dari log: proses mati karena uncaught exception -> Crashlytics ->
+// RuntimeInit$KillApplicationHandler -> Process.killProcess(myPid) +
+// System.exit(10). Itu sel-sel yang selama ini dibaca sebagai "dibunuh".
+// Hook handler uncaught supaya stack trace exception asli kelihatan.
+function hookCrash() {
+    try {
+        Java.perform(function () {
+            function _ts(t) {
+                try {
+                    var SW = Java.use('java.io.StringWriter');
+                    var PW = Java.use('java.io.PrintWriter');
+                    var sw = SW.$new();
+                    var pw = PW.$new(sw);
+                    t.printStackTrace(pw);
+                    pw.flush();
+                    return sw.toString().split('\n').slice(0, 30).join(' | ');
+                } catch (e) { return '' + t; }
+            }
+            try {
+                var T = Java.use('java.lang.Thread');
+                T.dispatchUncaughtException.overload('java.lang.Throwable').implementation = function (t) {
+                    log('crashj', 'Thread.dispatchUncaughtException: ' + _ts(t));
+                    return this.dispatchUncaughtException(t);
+                };
+            } catch (e) { log('crashj', 'Thread: ' + e); }
+            try {
+                var TG = Java.use('java.lang.ThreadGroup');
+                TG.uncaughtException.overload('java.lang.Thread', 'java.lang.Throwable').implementation = function (th, t) {
+                    log('crashj', 'ThreadGroup.uncaughtException thread=' + th.getName() + ' : ' + _ts(t));
+                    return this.uncaughtException(th, t);
+                };
+            } catch (e) { }
+            try {
+                var CH = Java.use('com.google.firebase.crashlytics.internal.common.CrashlyticsUncaughtExceptionHandler');
+                CH.uncaughtException.overload('java.lang.Thread', 'java.lang.Throwable').implementation = function (th, t) {
+                    log('crashj', 'Crashlytics uncaught thread=' + th.getName() + ' : ' + _ts(t));
+                    return this.uncaughtException(th, t);
+                };
+            } catch (e) { }
+            try {
+                var KH = Java.use('com.android.internal.os.RuntimeInit$KillApplicationHandler');
+                KH.uncaughtException.overload('java.lang.Thread', 'java.lang.Throwable').implementation = function (th, t) {
+                    log('crashj', 'KillApplicationHandler thread=' + th.getName() + ' : ' + _ts(t));
+                    return this.uncaughtException(th, t);
+                };
+            } catch (e) { }
+            log('init', 'crash exception hooks aktif');
+        });
+    } catch (e) { log('crashj', 'hookCrash: ' + e); }
+}
+
 // ============================ HIDE FRIDA FILES ============================
 // Frida menulis /data/data/<pkg>/frida<random>.dex + oat/.../frida*.odex.
 // libaf-android scan direktori app (suspicious_files) — rename supaya tidak
@@ -1180,6 +1232,7 @@ setImmediate(function () {
     hookJavaDump();
     hookJavaSentinel();
     hookKillDiag();
+    hookCrash();
 });
 // hookJavaSentinel membungkus body-nya dengan Java.perform — ditutup di atas
 // sentinel function dibuka dengan Java.perform, ditutup dalam definisi tersebut
