@@ -232,10 +232,14 @@ function hookNative() {
             onEnter: function (args) {
                 try {
                     var p = Memory.readCString(args[pathIdx]);
+                    this.path = p;
                     if (p && (p.indexOf('/su') !== -1 || p.indexOf('magisk') !== -1 ||
                               p.indexOf('supolicy') !== -1 || p.indexOf('xposed') !== -1)) {
                         this.fake = true;
                     }
+                    // catat fd untuk /proc/self/maps & status — nanti read() difilter
+                    this.isMaps = p && (p === '/proc/self/maps' || p === '/proc/' + Process.id + '/maps');
+                    this.isStatus = p && (p === '/proc/self/status' || p === '/proc/' + Process.id + '/status');
                 } catch (e) { }
             },
             onLeave: function (retval) {
@@ -262,14 +266,87 @@ function hookNative() {
         log('native', 'ptrace hook aktif');
     }
 
-    // ---------- 5. TracerPid spoof: /proc/self/status ----------
-    var readPtr = Module.findExportByName(null, 'read');
-    if (readPtr) {
-        // af-android baca status lalu parse "tracer_pid" — filter via fgets sudah
-        // mencakup kalau pakai FILE*; kalau pakai syscall read, baris tidak
-        // mengandung 'frida' sehingga lolos. TracerPid sendiri bukan frida
-        // indikator — frida-server punya TracerPid=0 saat tidak attach-ptrace.
+    // ---------- 5. read() filter untuk fd /proc/self/maps ----------
+    // af-android membaca maps via open()+read() langsung (bukan fgets/FILE*),
+    // jadi filter fgets tidak menutupnya. Hook read(): kalau buffer mengandung
+    // baris frida/gum-js/linjector, replace baris tersebut dengan padding.
+    var openPtr2 = Module.findExportByName(null, 'open');
+    var openatPtr2 = Module.findExportByName(null, 'openat');
+    var mapsFds = {};   // fd -> true
+
+    function trackMapsFd(path, fd) {
+        if (path === '/proc/self/maps' || path === '/proc/' + Process.id + '/maps') {
+            mapsFds[fd] = true;
+        }
     }
+
+    if (openPtr2) {
+        Interceptor.attach(openPtr2, {
+            onEnter: function (args) {
+                try { this.p = Memory.readCString(args[0]); } catch (e) { this.p = null; }
+            },
+            onLeave: function (retval) {
+                if (this.p && !retval.isNull()) trackMapsFd(this.p, retval.toInt32());
+            }
+        });
+    }
+    if (openatPtr2) {
+        Interceptor.attach(openatPtr2, {
+            onEnter: function (args) {
+                try { this.p = Memory.readCString(args[1]); } catch (e) { this.p = null; }
+            },
+            onLeave: function (retval) {
+                if (this.p && !retval.isNull()) trackMapsFd(this.p, retval.toInt32());
+            }
+        });
+    }
+
+    var readPtr2 = Module.findExportByName(null, 'read');
+    if (readPtr2) {
+        Interceptor.attach(readPtr2, {
+            onEnter: function (args) {
+                this.fd = args[0].toInt32();
+                this.buf = args[1];
+            },
+            onLeave: function (retval) {
+                var n = retval.toInt32();
+                if (n <= 0 || !mapsFds[this.fd]) return;
+                try {
+                    var content = Memory.readUtf8String(this.buf, n);
+                    if (content && content.indexOf('frida') !== -1) {
+                        // build versi bersih: buang baris yang mengandung frida
+                        var lines = content.split('\n');
+                        var clean = [];
+                        for (var i = 0; i < lines.length; i++) {
+                            var L = lines[i];
+                            if (L.indexOf('frida') === -1 && L.indexOf('gum-js') === -1 &&
+                                L.indexOf('linjector') === -1) {
+                                clean.push(L);
+                            } else {
+                                // ganti dengan baris dummy panjang sama agar ukuran
+                                // konsisten (beberapa parser cek alignment)
+                                clean.push('#' + new Array(Math.max(1, L.length)).join('#'));
+                            }
+                        }
+                        var out = clean.join('\n');
+                        if (out.length >= n) out = out.substring(0, n);
+                        Memory.writeUtf8String(this.buf, out);
+                    }
+                } catch (e) { }
+            }
+        });
+        log('native', 'read() maps filter aktif');
+    }
+
+    // ---------- 6. anti-frida process scan: sembunyikan cmdline frida-server ----------
+    // af-android enumerasi /proc/<pid>/cmdline. Frida-server jalan sebagai proses
+    // terpisah TIDAK bisa disembunyikan dari dalam app (beda cgroup). Solusi:
+    // rename frida-server sebelum start, atau jalankan dengan nama non-frida:
+    //   cp frida-server /data/local/tmp/FS0 && /data/local/tmp/FS0
+    // plus: hook readdir di /proc hanya dari dalam app tidak cukup karena scan
+    // baca /proc root. Yang bisa: pastikan nama proses tidak mengandung 'frida'.
+
+    log('native', 'read() maps filter terpasang');
 }
 
 // ============================ FLUTTER LAYER ============================
@@ -319,4 +396,18 @@ setImmediate(function () {
  *   normal tapi transaksi ditolak, signal-lah yang jadi masalah.
  * - PlayIntegrity plugin dipanggil via Flutter channel — hook Java-nya hanya
  *   menangkap sisi Android, sisi Dart tidak.
+ *
+ * PENTING (bukti dari logcat: app exit(0) tanpa frida; dengan frida mati):
+ * 1. af-android baca /proc/self/maps via open()+read() langsung — sudah
+ *    ditutup oleh read() filter di atas.
+ * 2. Proses frida-server TERLIHAT dari scan /proc/<pid>/cmdline — dari dalam
+ *    app tidak bisa disembunyikan (beda cgroup). Solusi:
+ *       cd /data/local/tmp && mv frida-server FS0 && ./FS0
+ *    atau pakai nama non-frida + jalankan di port custom:
+ *       ./FS0 -l 0.0.0.0:7777
+ *    lalu dari PC: frida -H <ip>:7777 -f com.gojek.gopay -l gopay_bypass.js
+ * 3. Frida GADGET injection (gadget .so di-load app) lebih susah dideteksi
+ *    daripada frida-server karena tidak muncul sebagai proses terpisah.
+ * 4. Kalau tetap exit: signal sudah terkirim sebelum hook terpasang. Spawn
+ *    mode wajib, dan coba jeda hook — frida spawn sudah paling awal.
  */
