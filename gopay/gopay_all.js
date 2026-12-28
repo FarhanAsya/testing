@@ -689,6 +689,78 @@ function hookJavaSentinel() { Java.perform(function () {
             onComplete: function () { }
         });
     } catch (e) { }
+
+    // ============ 6. Blok self-exit / process kill ============
+    // App exit(0) rapi setelah verdict server. Tahan supaya bisa lihat
+    // perilaku app dengan verdict ditolak (debugging only — app mungkin
+    // tidak stabil setelah ini).
+    try {
+        var Runtime = Java.use('java.lang.Runtime');
+        Runtime.exit.implementation = function (code) {
+            log('block', 'Runtime.exit(' + code + ') DIBLOKIR');
+        };
+        Runtime.halt.implementation = function (code) {
+            log('block', 'Runtime.halt(' + code + ') DIBLOKIR');
+        };
+    } catch (e) { }
+    try {
+        var System = Java.use('java.lang.System');
+        System.exit.implementation = function (code) {
+            log('block', 'System.exit(' + code + ') DIBLOKIR');
+        };
+    } catch (e) { }
+    // Process.kill Process.sendSignal native
+    try {
+        var killPtr = Module.findGlobalExportByName('kill');
+        if (killPtr) {
+            var killFn = new NativeFunction(killPtr, 'int', ['int', 'int']);
+            Interceptor.attach(killPtr, {
+                onEnter: function (args) {
+                    var pid = args[0].toInt32();
+                    var sig = args[1].toInt32();
+                    if (pid === Process.id && (sig === 9 || sig === 15)) {
+                        log('block', 'kill(self, ' + sig + ') DIBLOKIR');
+                        args[1] = ptr(0); // signal 0 = no-op
+                    }
+                }
+            });
+        }
+    } catch (e) { }
+
+    // ============ 7. Spoof device fingerprint (emulator → fisik) ============
+    // cpu_abi=x86_64, brand/model Xiaomi tapi star2qltechn mismatch. Paksa
+    // Build fields ke device fisik umum.
+    try {
+        var Build = Java.use('android.os.Build');
+        Build.DEVICE.value = 'star2qltechn';
+        Build.PRODUCT.value = 'star2qltechn';
+        Build.BRAND.value = 'samsung';
+        Build.MANUFACTURER.value = 'samsung';
+        Build.MODEL.value = 'SM-G975F';
+        Build.FINGERPRINT.value = 'samsung/star2qltechnxx/star2qltechn:10/QP1A.190711.020/G975FXXU8DTJ1:user/release-keys';
+        Build.HARDWARE.value = 'exynos9820';
+        Build.FLATTENED_HARDWARE.value = 'exynos9820';
+        var BuildVer = Java.use('android.os.Build$VERSION');
+        BuildVer.RELEASE.value = '10';
+        BuildVer.SDK_INT.value = 29;
+        log('spoof', 'Build fields → Samsung S10+');
+    } catch (e) { log('spoof', 'Build: ' + e); }
+    // SystemProperties — cpu_abi, houdini
+    try {
+        var SP = Java.use('android.os.SystemProperties');
+        var spGet = SP.get.overload('java.lang.String');
+        spGet.implementation = function (key) {
+            var v = spGet.call(this, key);
+            if (key === 'ro.product.cpu.abi' || key === 'ro.product.cpu.abi2') {
+                log('spoof', key + ' ' + v + ' → arm64-v8a');
+                return 'arm64-v8a';
+            }
+            if (key === 'ro.build.fingerprint') return 'samsung/star2qltechnxx/star2qltechn:10/QP1A.190711.020/G975FXXU8DTJ1:user/release-keys';
+            if (key.indexOf('houdini') !== -1 || key.indexOf('nativebridge') !== -1) return '';
+            return v;
+        };
+        log('spoof', 'SystemProperties.get hooked');
+    } catch (e) { log('spoof', 'SystemProperties: ' + e); }
     });
 }
 
