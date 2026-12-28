@@ -226,7 +226,8 @@ function hookNative() {
         log('native', 'strstr filter aktif');
     }
 
-    // ---------- 3. open/fopen access ke /su binary path ----------
+    // ---------- 3. open/fopen access: filter su/magisk/xposed/frida + log /proc ----------
+    var _seenPaths = {};
     ['fopen', 'open', 'openat', 'access', 'stat', 'lstat'].forEach(function (fn) {
         var ptrFn = Module.findGlobalExportByName(fn);
         if (!ptrFn) return;
@@ -240,9 +241,30 @@ function hookNative() {
                               p.indexOf('supolicy') !== -1 || p.indexOf('xposed') !== -1)) {
                         this.fake = true;
                     }
-                    // catat fd untuk /proc/self/maps & status — nanti read() difilter
+                    // sembunyikan file 'frida*' di direktori data app sendiri
+                    // (Frida menulis frida<random>.dex di /data/data/<pkg>/)
+                    if (p && p.indexOf('frida') !== -1 &&
+                        (p.indexOf('/data/data/com.gojek.gopay') === 0 ||
+                         p.indexOf('/data/user/0/com.gojek.gopay') === 0)) {
+                        this.fake = true;
+                        log('frida', 'HIDE path: ' + p);
+                    }
+                    // catat fd untuk /proc/self/maps, status, task/*/comm — nanti read() difilter
                     this.isMaps = p && (p === '/proc/self/maps' || p === '/proc/' + Process.id + '/maps');
                     this.isStatus = p && (p === '/proc/self/status' || p === '/proc/' + Process.id + '/status');
+                    this.isComm = p && p.indexOf('/proc/') === 0 &&
+                        (p.indexOf('/task/') !== -1 || p.indexOf('/self/') !== -1) &&
+                        p.substring(p.length - 5) === '/comm';
+                    // log akses /proc yang menarik (sekali per path)
+                    if (p && (p.indexOf('/proc/self') === 0 || p.indexOf('/proc/' + Process.id) === 0 ||
+                              p.indexOf('/proc/') === 0 && (p.indexOf('maps') !== -1 ||
+                              p.indexOf('mounts') !== -1 || p.indexOf('cmdline') !== -1 ||
+                              p.indexOf('status') !== -1 || p.indexOf('task') !== -1))) {
+                        if (!_seenPaths[p]) {
+                            _seenPaths[p] = true;
+                            log('proc', fn + '(' + p + ')');
+                        }
+                    }
                 } catch (e) { }
             },
             onLeave: function (retval) {
@@ -275,11 +297,16 @@ function hookNative() {
     // baris frida/gum-js/linjector, replace baris tersebut dengan padding.
     var openPtr2 = Module.findGlobalExportByName('open');
     var openatPtr2 = Module.findGlobalExportByName('openat');
-    var mapsFds = {};   // fd -> true
+    var mapsFds = {};   // fd -> 'maps' | 'comm' | 'status'
 
     function trackMapsFd(path, fd) {
+        if (!path) return;
         if (path === '/proc/self/maps' || path === '/proc/' + Process.id + '/maps') {
-            mapsFds[fd] = true;
+            mapsFds[fd] = 'maps';
+        } else if (path.substring(path.length - 5) === '/comm' && path.indexOf('/proc/') === 0) {
+            mapsFds[fd] = 'comm';
+        } else if (path === '/proc/self/status' || path === '/proc/' + Process.id + '/status') {
+            mapsFds[fd] = 'status';
         }
     }
 
@@ -315,6 +342,20 @@ function hookNative() {
                 var n = retval.toInt32();
                 if (n <= 0 || !mapsFds[this.fd]) return;
                 try {
+                    var kind = mapsFds[this.fd];
+                    if (kind === 'comm') {
+                        // thread name: jangan biarkan 'gum-js-loop'/'gmain'/'frida' terbaca
+                        Memory.writeUtf8String(this.buf, 'app');
+                        return;
+                    }
+                    if (kind === 'status') {
+                        var st = Memory.readUtf8String(this.buf, n);
+                        if (st && st.indexOf('TracerPid') !== -1) {
+                            var st2 = st.replace(/(TracerPid:\s*)\d+/g, function (mm, p1) { return p1 + '0'; });
+                            Memory.writeUtf8String(this.buf, st2);
+                        }
+                        return;
+                    }
                     var content = Memory.readUtf8String(this.buf, n);
                     if (content && content.indexOf('frida') !== -1) {
                         // build versi bersih: buang baris yang mengandung frida
@@ -821,6 +862,44 @@ function hookJavaSentinel() { Java.perform(function () {
 // (SIGKILL dari system_server / LDPlayer APP_KILL / LMK). SIGKILL tidak bisa
 // ditangkap di dalam proses — yang tertangkap hanya heartbeat yang mendadak
 // berhenti dan logcat ActivityManager.
+// ============================ HIDE FRIDA FILES ============================
+// Frida menulis /data/data/<pkg>/frida<random>.dex + oat/.../frida*.odex.
+// libaf-android scan direktori app (suspicious_files) — rename supaya tidak
+// ketemu. Dijalankan sekali saat script load.
+function hideFridaFiles() {
+    try {
+        Java.perform(function () {
+            var File = Java.use('java.io.File');
+            var dirs = ['/data/data/com.gojek.gopay', '/data/user/0/com.gojek.gopay'];
+            var count = 0;
+            function scan(dir, depth) {
+                if (depth > 3) return;
+                try {
+                    var f = File.$new(dir);
+                    var list = f.listFiles();
+                    if (list === null) return;
+                    for (var i = 0; i < list.length; i++) {
+                        var c = list[i];
+                        var name = c.getName();
+                        if (name.indexOf('frida') !== -1) {
+                            try {
+                                var np = c.getParent() + '/.cache' + Math.floor(Math.random() * 1000000);
+                                var ok = c.renameTo(File.$new(np));
+                                log('frida', 'RENAME ' + c.getAbsolutePath() + ' -> ' + np + ' : ' + ok);
+                                if (ok) count++;
+                            } catch (e1) { log('frida', 'rename err: ' + e1); }
+                        } else if (c.isDirectory()) {
+                            scan(c.getAbsolutePath(), depth + 1);
+                        }
+                    }
+                } catch (e2) { }
+            }
+            dirs.forEach(function (d) { scan(d, 0); });
+            log('init', 'hideFridaFiles selesai (' + count + ' renamed)');
+        });
+    } catch (e) { log('frida', 'hideFridaFiles: ' + e); }
+}
+
 var _replacedExitAddrs = {};
 function hookKillDiag() {
     log('init', 'hookKillDiag start');
@@ -1038,6 +1117,32 @@ function hookKillDiag() {
         log('init', 'exception handler aktif');
     } catch (e) { }
 
+    // 3b. Module observer — lihat kapan libaf/libflutter/libapp muncul + arch ELF
+    try {
+        Process.attachModuleObserver({
+            onAdded: function (m) {
+                try {
+                    var nm = m.name;
+                    if (nm.indexOf('libaf') === -1 && nm.indexOf('libflutter') === -1 &&
+                        nm.indexOf('libapp') === -1 && nm.indexOf('libhoudini') === -1) return;
+                    var mach = '';
+                    try { mach = '0x' + m.base.add(0x12).readU16().toString(16); } catch (e0) { }
+                    log('mod', 'loaded ' + nm + ' @ ' + m.base + ' size=' + m.size + ' e_machine=' + mach);
+                    try {
+                        m.enumerateExports().forEach(function (e) {
+                            if (e.name === 'exit' || e.name === '_exit' || e.name === 'abort' ||
+                                e.name === 'system' || e.name.indexOf('sentinel') !== -1) {
+                                log('mod', '  ' + nm + ' export ' + e.name + ' @ ' + e.address);
+                            }
+                        });
+                    } catch (e1) { }
+                } catch (e) { }
+            },
+            onRemoved: function (m) { }
+        });
+        log('init', 'module observer aktif');
+    } catch (e) { log('mod', 'observer: ' + e); }
+
     // 4. Heartbeat — kalau berhenti mendadak tanpa [block]/[kill], itu external kill
     var hb = 0;
     log('hb', 'alive #0 pid=' + Process.id);
@@ -1068,6 +1173,7 @@ function hookKillDiag() {
 // ============================ ENTRY ============================
 setImmediate(function () {
     log('init', 'GoPay all-in-one bypass + dump + sentinel — pid ' + Process.id);
+    hideFridaFiles();
     hookNative();
     hookJava();
     hookFlutter();
