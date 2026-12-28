@@ -798,6 +798,76 @@ function hookJavaSentinel() { Java.perform(function () {
 // ditangkap di dalam proses — yang tertangkap hanya heartbeat yang mendadak
 // berhenti dan logcat ActivityManager.
 function hookKillDiag() {
+    log('init', 'hookKillDiag start');
+
+    // 0. Java exec/finish — deteksi app yang manggil shell (am force-stop /
+    //    kill -9 lewat su) atau menutup activity sendiri.
+    try {
+        Java.perform(function () {
+            try {
+                var JLog = Java.use('android.util.Log');
+                var JExc = Java.use('java.lang.Exception');
+                var _js = function () {
+                    try {
+                        return JLog.getStackTraceString(JExc.$new()).split('\n').slice(0, 6).join(' | ');
+                    } catch (e) { return ''; }
+                };
+                var JRuntime = Java.use('java.lang.Runtime');
+                JRuntime.exec.overloads.forEach(function (ov) {
+                    ov.implementation = function () {
+                        var cmd = '';
+                        for (var i = 0; i < arguments.length; i++) {
+                            cmd += (arguments[i] !== null && arguments[i] !== undefined)
+                                ? arguments[i].toString() : 'null';
+                            cmd += ' ';
+                        }
+                        log('exec', 'Runtime.exec: ' + cmd + ' :: ' + _js());
+                        return ov.apply(this, arguments);
+                    };
+                });
+                var JPB = Java.use('java.lang.ProcessBuilder');
+                JPB.start.implementation = function () {
+                    try { log('exec', 'ProcessBuilder.start: ' + this.command().toString() + ' :: ' + _js()); } catch (e) { }
+                    return this.start();
+                };
+                var JAct = Java.use('android.app.Activity');
+                ['finish', 'finishAffinity', 'finishAndRemoveTask'].forEach(function (mn) {
+                    try {
+                        JAct[mn].overloads.forEach(function (ov) {
+                            ov.implementation = function () {
+                                log('finish', 'Activity.' + mn + ' :: ' + _js());
+                                return ov.apply(this, arguments);
+                            };
+                        });
+                    } catch (e) { }
+                });
+                log('init', 'Java exec/finish hooks aktif');
+            } catch (e) { log('exec', 'hooks: ' + e); }
+            // installer package spoof — payload AppsFlyer membawa
+            // installer_package=com.inwepo.apkinstaller (sinyal sideload).
+            try {
+                var APM = Java.use('android.app.ApplicationPackageManager');
+                APM.getInstallerPackageName.overload('java.lang.String').implementation = function (pkg) {
+                    log('spoof', 'getInstallerPackageName(' + pkg + ') → com.android.vending');
+                    return 'com.android.vending';
+                };
+                try {
+                    APM.getInstallSourceInfo.overload('java.lang.String').implementation = function (pkg) {
+                        try {
+                            log('spoof', 'getInstallSourceInfo(' + pkg + ') → google play');
+                            var InstallSourceInfo = Java.use('android.content.pm.InstallSourceInfo');
+                            return InstallSourceInfo.$new('com.android.vending', null, 'com.android.vending', null);
+                        } catch (e3) {
+                            log('spoof', 'getInstallSourceInfo err: ' + e3);
+                            return null;
+                        }
+                    };
+                } catch (e2) { }
+                log('init', 'installer package spoof aktif');
+            } catch (e) { log('spoof', 'installer: ' + e); }
+        });
+    } catch (e) { log('exec', 'Java.perform: ' + e); }
+
     // 1. libc exit/_exit/abort — self-exit lewat jalur native.
     //    Di-REPLACE (bukan attach): log + tidur, supaya proses tetap hidup
     //    walau app mau bunuh diri lewat jalur native. Kalau log ini TIDAK
@@ -844,11 +914,54 @@ function hookKillDiag() {
                                 .map(function (a) { return DebugSymbol.fromAddress(a).toString(); })
                                 .join(' | '));
                         }
+                        // arm64: kill=129, tkill=130, tgkill=131
+                        // x86_64: kill=62, tkill=200, tgkill=234
+                        if (nr === 129 || nr === 130 || nr === 131 || nr === 62 || nr === 200 || nr === 234) {
+                            log('kill', 'syscall(' + nr + ') kill/tgkill args=' +
+                                args[1] + ',' + args[2] + ',' + args[3] + ' selfPid=' + Process.id);
+                        }
                     } catch (e) { }
                 }
             });
             log('init', 'syscall exit hook aktif');
         }
+    } catch (e) { }
+
+    // 2b. raise / tgkill / tkill / pthread_kill — jalur sinyal fatal
+    //     (abort, SIGKILL ke diri sendiri). Signal fatal di-nol-kan.
+    try {
+        ['raise', 'tgkill', 'tkill', 'pthread_kill'].forEach(function (fn) {
+            var p = Module.findGlobalExportByName(fn);
+            if (!p) return;
+            try {
+                Interceptor.attach(p, {
+                    onEnter: function (args) {
+                        try {
+                            function fatal(sig) { return sig === 9 || sig === 6 || sig === 15; }
+                            if (fn === 'raise') {
+                                var s = args[0].toInt32();
+                                log('kill', 'libc raise(' + s + ')');
+                                if (fatal(s)) args[0] = ptr(0);
+                            } else if (fn === 'tgkill') {
+                                var s2 = args[2].toInt32();
+                                log('kill', 'libc tgkill(' + args[0].toInt32() + ',' +
+                                    args[1].toInt32() + ',' + s2 + ')');
+                                if (fatal(s2)) args[2] = ptr(0);
+                            } else if (fn === 'tkill') {
+                                var s3 = args[1].toInt32();
+                                log('kill', 'libc tkill(' + args[0].toInt32() + ',' + s3 + ')');
+                                if (fatal(s3)) args[1] = ptr(0);
+                            } else if (fn === 'pthread_kill') {
+                                var s4 = args[1].toInt32();
+                                log('kill', 'libc pthread_kill(thread,' + s4 + ')');
+                                if (fatal(s4)) args[1] = ptr(0);
+                            }
+                        } catch (e) { }
+                    }
+                });
+                log('init', 'libc ' + fn + ' hook aktif');
+            } catch (e2) { log('kill', fn + ': ' + e2); }
+        });
     } catch (e) { }
 
     // 3. Crash handler — native crash sebelum mati
@@ -868,10 +981,11 @@ function hookKillDiag() {
 
     // 4. Heartbeat — kalau berhenti mendadak tanpa [block]/[kill], itu external kill
     var hb = 0;
+    log('hb', 'alive #0 pid=' + Process.id);
     setInterval(function () {
         hb++;
         log('hb', 'alive #' + hb + ' pid=' + Process.id);
-    }, 3000);
+    }, 1000);
 }
 
 /*
