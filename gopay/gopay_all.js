@@ -834,9 +834,10 @@ function hookJavaSentinel() { Java.perform(function () {
         Object.keys(BF).forEach(function (k) {
             try { Build[k].value = BF[k]; } catch (e1) { log('spoof', 'Build.' + k + ': ' + e1); }
         });
-        try { Java.use('android.os.Build$VERSION').RELEASE.value = '10'; } catch (e2) { }
-        try { Java.use('android.os.Build$VERSION').SDK_INT.value = 29; } catch (e3) { }
-        log('spoof', 'Build fields → Samsung S10+');
+        // JANGAN ubah Build$VERSION.SDK_INT / RELEASE — device asli SDK 28 (Android 9).
+        // Menaikkan SDK_INT ke 29 bikin kode app memanggil API level 29 yang tidak
+        // ada di runtime → uncaught exception → Crashlytics kill app.
+        log('spoof', 'Build fields → Samsung S10+ (SDK_INT dibiarkan apa adanya)');
     } catch (e) { log('spoof', 'Build: ' + e); }
     // SystemProperties — cpu_abi, houdini
     try {
@@ -924,12 +925,14 @@ function hideFridaFiles() {
             var File = Java.use('java.io.File');
             var dirs = ['/data/data/com.gojek.gopay', '/data/user/0/com.gojek.gopay'];
             var count = 0;
-            function scan(dir, depth) {
-                if (depth > 3) return;
+            function scan(dir, depth, isTop) {
+                if (depth > 4) return;
                 try {
                     var f = File.$new(dir);
+                    if (!f.exists()) { if (isTop) log('frida', 'dir tidak ada: ' + dir); return; }
                     var list = f.listFiles();
-                    if (list === null) return;
+                    if (list === null) { if (isTop) log('frida', 'listFiles null: ' + dir); return; }
+                    if (isTop) log('frida', 'list ' + dir + ' → ' + list.length + ' entries');
                     for (var i = 0; i < list.length; i++) {
                         var c = list[i];
                         var name = c.getName();
@@ -941,12 +944,12 @@ function hideFridaFiles() {
                                 if (ok) count++;
                             } catch (e1) { log('frida', 'rename err: ' + e1); }
                         } else if (c.isDirectory()) {
-                            scan(c.getAbsolutePath(), depth + 1);
+                            scan(c.getAbsolutePath(), depth + 1, false);
                         }
                     }
-                } catch (e2) { }
+                } catch (e2) { if (isTop) log('frida', 'scan err ' + dir + ': ' + e2); }
             }
-            dirs.forEach(function (d) { scan(d, 0); });
+            dirs.forEach(function (d) { scan(d, 0, true); });
             log('init', 'hideFridaFiles selesai (' + count + ' renamed)');
         });
     } catch (e) { log('frida', 'hideFridaFiles: ' + e); }
@@ -1226,6 +1229,8 @@ function hookKillDiag() {
 setImmediate(function () {
     log('init', 'GoPay all-in-one bypass + dump + sentinel — pid ' + Process.id);
     hideFridaFiles();
+    setTimeout(hideFridaFiles, 1500);
+    setTimeout(hideFridaFiles, 3000);
     hookNative();
     hookJava();
     hookFlutter();
