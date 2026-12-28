@@ -694,36 +694,64 @@ function hookJavaSentinel() { Java.perform(function () {
     // App exit(0) rapi setelah verdict server. Tahan supaya bisa lihat
     // perilaku app dengan verdict ditolak (debugging only — app mungkin
     // tidak stabil setelah ini).
+    function _stk() {
+        try {
+            var E = Java.use('java.lang.Exception');
+            var Log = Java.use('android.util.Log');
+            var s = Log.getStackTraceString(E.$new());
+            var lines = s.split('\n');
+            return lines.slice(0, 8).join(' | ');
+        } catch (e) { return '(no stack)'; }
+    }
     try {
         var Runtime = Java.use('java.lang.Runtime');
         Runtime.exit.implementation = function (code) {
-            log('block', 'Runtime.exit(' + code + ') DIBLOKIR');
+            log('block', 'Runtime.exit(' + code + ') DIBLOKIR :: ' + _stk());
         };
         Runtime.halt.implementation = function (code) {
-            log('block', 'Runtime.halt(' + code + ') DIBLOKIR');
+            log('block', 'Runtime.halt(' + code + ') DIBLOKIR :: ' + _stk());
         };
     } catch (e) { }
     try {
         var System = Java.use('java.lang.System');
         System.exit.implementation = function (code) {
-            log('block', 'System.exit(' + code + ') DIBLOKIR');
+            log('block', 'System.exit(' + code + ') DIBLOKIR :: ' + _stk());
         };
     } catch (e) { }
-    // Process.kill Process.sendSignal native
+    // android.os.Process.killProcess / sendSignal — jalur yang dipakai
+    // ActivityManager / Process.killProcess(Process.myPid())
+    try {
+        var AProcess = Java.use('android.os.Process');
+        var myPid = AProcess.myPid();
+        AProcess.killProcess.overload('int').implementation = function (pid) {
+            log('block', 'Process.killProcess(' + pid + ') myPid=' + myPid + ' :: ' + _stk());
+            if (pid === myPid || pid === Process.id) {
+                log('block', '  → DIBLOKIR (self kill)');
+                return;
+            }
+            return this.killProcess(pid);
+        };
+        AProcess.sendSignal.overload('int', 'int').implementation = function (pid, sig) {
+            log('block', 'Process.sendSignal(' + pid + ',' + sig + ') :: ' + _stk());
+            return this.sendSignal(pid, sig);
+        };
+        log('init', 'Process.killProcess/sendSignal hooked');
+    } catch (e) { log('init', 'Process hooks: ' + e); }
+    // kill(2) native: blok kill ke diri sendiri (SIGKILL/SIGTERM/SIGABRT)
     try {
         var killPtr = Module.findGlobalExportByName('kill');
         if (killPtr) {
-            var killFn = new NativeFunction(killPtr, 'int', ['int', 'int']);
             Interceptor.attach(killPtr, {
                 onEnter: function (args) {
                     var pid = args[0].toInt32();
                     var sig = args[1].toInt32();
-                    if (pid === Process.id && (sig === 9 || sig === 15)) {
-                        log('block', 'kill(self, ' + sig + ') DIBLOKIR');
+                    if (pid === Process.id && (sig === 9 || sig === 15 || sig === 6)) {
+                        log('block', 'kill(self, ' + sig + ') DIBLOKIR :: ' + _stk());
                         args[1] = ptr(0); // signal 0 = no-op
                     }
                 }
             });
+            log('init', 'libc kill hook aktif');
         }
     } catch (e) { }
 
@@ -764,6 +792,88 @@ function hookJavaSentinel() { Java.perform(function () {
     });
 }
 
+// ============================ EXIT / WATCHDOG ============================
+// Tanpa log [block]/[kill]/[crash], artinya proses dibunuh dari LUAR
+// (SIGKILL dari system_server / LDPlayer APP_KILL / LMK). SIGKILL tidak bisa
+// ditangkap di dalam proses — yang tertangkap hanya heartbeat yang mendadak
+// berhenti dan logcat ActivityManager.
+function hookKillDiag() {
+    // 1. libc exit/_exit/abort — self-exit lewat jalur native.
+    //    Di-REPLACE (bukan attach): log + tidur, supaya proses tetap hidup
+    //    walau app mau bunuh diri lewat jalur native. Kalau log ini TIDAK
+    //    muncul tapi heartbeat berhenti → dibunuh dari LUAR (SIGKILL).
+    try {
+        var usleepPtr = Module.findGlobalExportByName('usleep');
+        var usleepFn = usleepPtr ? new NativeFunction(usleepPtr, 'int', ['uint']) : null;
+        ['exit', '_exit', 'abort'].forEach(function (fn) {
+            var p = Module.findGlobalExportByName(fn);
+            if (!p) return;
+            try {
+                var cbArgs = (fn === 'abort') ? [] : ['int'];
+                var code = 0;
+                if (fn === 'abort') {
+                    Interceptor.replace(p, new NativeCallback(function () {
+                        log('block', 'libc abort() DIBLOKIR — tidur');
+                        if (usleepFn) { for (var i = 0; i < 600; i++) usleepFn(1000000); }
+                        while (true) { if (usleepFn) usleepFn(1000000); }
+                    }, 'void', []));
+                } else {
+                    Interceptor.replace(p, new NativeCallback(function (c) {
+                        log('block', 'libc ' + fn + '(' + c + ') DIBLOKIR — tidur');
+                        if (usleepFn) { for (var i = 0; i < 600; i++) usleepFn(1000000); }
+                        while (true) { if (usleepFn) usleepFn(1000000); }
+                    }, 'void', ['int']));
+                }
+                log('init', 'libc ' + fn + ' REPLACED');
+            } catch (e2) { log('kill', fn + ' replace: ' + e2); }
+        });
+    } catch (e) { log('kill', 'exit hooks: ' + e); }
+
+    // 2. syscall(2) langsung untuk exit_group/exit
+    try {
+        var syscallPtr = Module.findGlobalExportByName('syscall');
+        if (syscallPtr) {
+            Interceptor.attach(syscallPtr, {
+                onEnter: function (args) {
+                    try {
+                        var nr = args[0].toInt32();
+                        // arm64: exit=93, exit_group=94 ; x86_64: exit=60, exit_group=231
+                        if (nr === 94 || nr === 93 || nr === 231 || nr === 60) {
+                            log('kill', 'syscall(' + nr + ') exit_group/exit CALLED');
+                            log('kill', Thread.backtrace(this.context, Backtracer.ACCURATE)
+                                .map(function (a) { return DebugSymbol.fromAddress(a).toString(); })
+                                .join(' | '));
+                        }
+                    } catch (e) { }
+                }
+            });
+            log('init', 'syscall exit hook aktif');
+        }
+    } catch (e) { }
+
+    // 3. Crash handler — native crash sebelum mati
+    try {
+        Process.setExceptionHandler(function (detail) {
+            log('crash', 'exception: ' + detail.type + ' at ' + detail.address +
+                ' :: ' + detail.description);
+            try {
+                log('crash', Thread.backtrace(detail.context, Backtracer.ACCURATE)
+                    .map(function (a) { return DebugSymbol.fromAddress(a).toString(); })
+                    .join(' | '));
+            } catch (e) { }
+            return false;
+        });
+        log('init', 'exception handler aktif');
+    } catch (e) { }
+
+    // 4. Heartbeat — kalau berhenti mendadak tanpa [block]/[kill], itu external kill
+    var hb = 0;
+    setInterval(function () {
+        hb++;
+        log('hb', 'alive #' + hb + ' pid=' + Process.id);
+    }, 3000);
+}
+
 /*
  * CATETAN PENTING:
  * Verdict "ditolak oleh Sentinel" kemungkinan besar bukan murni lokal —
@@ -790,6 +900,7 @@ setImmediate(function () {
     hookFlutter();
     hookJavaDump();
     hookJavaSentinel();
+    hookKillDiag();
 });
 // hookJavaSentinel membungkus body-nya dengan Java.perform — ditutup di atas
 // sentinel function dibuka dengan Java.perform, ditutup dalam definisi tersebut
