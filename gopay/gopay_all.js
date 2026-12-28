@@ -634,11 +634,17 @@ function hookJavaSentinel() { Java.perform(function () {
             if (!bb) return '';
             var dup = bb.duplicate();
             var n = dup.remaining();
-            var len = Math.min(n, 256);
+            var len = Math.min(n, 128);
             var arr = Java.array('byte', new Array(len).fill(0));
             dup.get(arr, 0, len);
             var Str = Java.use('java.lang.String');
-            return Str.$new(arr, 'UTF-8').toString().replace(/[^\x20-\x7e]/g, '.');
+            var asc = Str.$new(arr, 'UTF-8').toString().replace(/[^\x20-\x7e]/g, '.');
+            var hex = '';
+            for (var i = 0; i < len; i++) {
+                var b = (arr[i] & 0xff).toString(16);
+                hex += (b.length < 2 ? '0' : '') + b;
+            }
+            return asc + ' | hex=' + hex;
         } catch (e) { return 'ERR:' + e; }
     }
     try {
