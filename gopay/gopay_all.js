@@ -799,6 +799,15 @@ function hookJavaSentinel() { Java.perform(function () {
 // berhenti dan logcat ActivityManager.
 function hookKillDiag() {
     log('init', 'hookKillDiag start');
+    try {
+        log('init', 'arch=' + Process.arch + ' pageSize=' + Process.pageSize);
+        Process.enumerateModules().forEach(function (m) {
+            if (m.name.indexOf('libc') !== -1 || m.name.indexOf('houdini') !== -1 ||
+                m.name.indexOf('libaf') !== -1 || m.name.indexOf('flutter') !== -1) {
+                log('init', 'mod ' + m.name + ' base=' + m.base + ' size=' + m.size);
+            }
+        });
+    } catch (e) { log('init', 'module scan: ' + e); }
 
     // 0. Java exec/finish — deteksi app yang manggil shell (am force-stop /
     //    kill -9 lewat su) atau menutup activity sendiri.
