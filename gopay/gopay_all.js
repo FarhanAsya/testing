@@ -181,7 +181,7 @@ function hookJava() {
 function hookNative() {
 
     // ---------- 1. fgets filter untuk /proc/self/maps, mounts, status ----------
-    var fgetsPtr = Module.findExportByName(null, 'fgets');
+    var fgetsPtr = Module.findGlobalExportByName('fgets');
     if (fgetsPtr) {
         Interceptor.attach(fgetsPtr, {
             onLeave: function (retval) {
@@ -201,7 +201,7 @@ function hookNative() {
     }
 
     // ---------- 2. strstr blind untuk keyword deteksi ----------
-    var strstrPtr = Module.findExportByName(null, 'strstr');
+    var strstrPtr = Module.findGlobalExportByName('strstr');
     if (strstrPtr) {
         Interceptor.attach(strstrPtr, {
             onEnter: function (args) {
@@ -228,7 +228,7 @@ function hookNative() {
 
     // ---------- 3. open/fopen access ke /su binary path ----------
     ['fopen', 'open', 'openat', 'access', 'stat', 'lstat'].forEach(function (fn) {
-        var ptrFn = Module.findExportByName(null, fn);
+        var ptrFn = Module.findGlobalExportByName(fn);
         if (!ptrFn) return;
         var pathIdx = (fn === 'openat') ? 1 : 0;
         Interceptor.attach(ptrFn, {
@@ -255,7 +255,7 @@ function hookNative() {
     log('native', 'file-access filter aktif');
 
     // ---------- 4. ptrace anti-debug (libhdc953.so) ----------
-    var ptracePtr = Module.findExportByName(null, 'ptrace');
+    var ptracePtr = Module.findGlobalExportByName('ptrace');
     if (ptracePtr) {
         Interceptor.attach(ptracePtr, {
             onLeave: function (retval) {
@@ -273,8 +273,8 @@ function hookNative() {
     // af-android membaca maps via open()+read() langsung (bukan fgets/FILE*),
     // jadi filter fgets tidak menutupnya. Hook read(): kalau buffer mengandung
     // baris frida/gum-js/linjector, replace baris tersebut dengan padding.
-    var openPtr2 = Module.findExportByName(null, 'open');
-    var openatPtr2 = Module.findExportByName(null, 'openat');
+    var openPtr2 = Module.findGlobalExportByName('open');
+    var openatPtr2 = Module.findGlobalExportByName('openat');
     var mapsFds = {};   // fd -> true
 
     function trackMapsFd(path, fd) {
@@ -304,7 +304,7 @@ function hookNative() {
         });
     }
 
-    var readPtr2 = Module.findExportByName(null, 'read');
+    var readPtr2 = Module.findGlobalExportByName('read');
     if (readPtr2) {
         Interceptor.attach(readPtr2, {
             onEnter: function (args) {
